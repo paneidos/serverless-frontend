@@ -27,6 +27,12 @@ import {
     StandardSiteBucket,
     StandardSiteBucketPolicy,
 } from "./s3";
+import type {
+    AwsPlus,
+    AwsV2Credentials,
+    AwsV3ClientConfig,
+    ServerlessPlus,
+} from "./types";
 
 interface AwsOutput {
     OutputKey: string;
@@ -89,14 +95,15 @@ function dummy() {
 class FrontendPlugin implements Plugin {
     commands: Plugin.Commands | undefined;
     hooks: Plugin.Hooks;
-    serverless: Serverless & ServerlessOutputs;
+    serverless: ServerlessPlus & ServerlessOutputs;
     options: Serverless.Options;
-    provider: Aws;
+    provider: AwsPlus;
     log: Plugin.Logging["log"];
     progress: Plugin.Logging["progress"];
+    #awsSdkV3Config: AwsV3ClientConfig | undefined;
 
     constructor(
-        serverless: Serverless & ServerlessOutputs,
+        serverless: ServerlessPlus & ServerlessOutputs,
         options: Serverless.Options,
         { log, progress }: Plugin.Logging,
     ) {
@@ -153,6 +160,41 @@ class FrontendPlugin implements Plugin {
         this.serverless.service.custom ??= {};
         this.serverless.service.custom.frontend ??= {};
         return this.serverless.service.custom.frontend;
+    }
+
+    #getAwsSdkV3Config(): AwsV3ClientConfig {
+        if (this.provider.getAwsSdkV3Config) {
+            return this.provider.getAwsSdkV3Config();
+        }
+
+        if (this.#awsSdkV3Config == null) {
+            const sdk = this.provider.sdk;
+            if (!sdk) {
+                throw new Error(
+                    "Serverless provider exposes neither getAwsSdkV3Config nor an AWS SDK v2 instance",
+                );
+            }
+            let credentials: AwsV2Credentials | null = null;
+            const getCredentials = async () => {
+                credentials =
+                    credentials ??
+                    (await sdk.config.credentialProvider.resolvePromise());
+                return {
+                    accessKeyId: credentials.accessKeyId,
+                    secretAccessKey: credentials.secretAccessKey,
+                    sessionToken: credentials.sessionToken, // undefined for long-term keys
+                    expiration: credentials.expireTime ?? undefined, // Date → triggers v3 refresh
+                };
+            };
+
+            this.#awsSdkV3Config = {
+                region: this.provider.getRegion(),
+                maxAttempts: 5,
+                retryMode: "standard",
+                credentials: getCredentials,
+            };
+        }
+        return this.#awsSdkV3Config;
     }
 
     async #hasFile(name: string): Promise<boolean> {
