@@ -12,8 +12,8 @@ import {
 } from "@aws-sdk/client-cloudfront";
 import {
     DeleteObjectsCommand,
-    ListObjectsV2Command,
     PutObjectCommand,
+    paginateListObjectsV2,
     S3Client,
 } from "@aws-sdk/client-s3";
 import archiver from "archiver";
@@ -97,6 +97,9 @@ interface FrontendConfig {
         extraOriginGroups?: CloudFrontOriginGroup[];
     };
 }
+
+// S3 DeleteObjects accepts at most 1000 keys per request
+const S3_DELETE_BATCH_SIZE = 1000;
 
 function dummy() {
     // Do nothing, used to fill undefined methods
@@ -865,12 +868,19 @@ class FrontendPlugin implements Plugin {
     }
 
     async listObjectsV2(bucketName: string): Promise<Array<{ Key: string }>> {
-        let contents: Array<{ Key?: string }>;
+        const objects: Array<{ Key: string }> = [];
         try {
-            const result = await this.#s3Client.send(
-                new ListObjectsV2Command({ Bucket: bucketName, Prefix: "" }),
+            const pages = paginateListObjectsV2(
+                { client: this.#s3Client },
+                { Bucket: bucketName, Prefix: "" },
             );
-            contents = result.Contents ?? [];
+            for await (const page of pages) {
+                for (const object of page.Contents ?? []) {
+                    if (object.Key != null) {
+                        objects.push({ Key: object.Key });
+                    }
+                }
+            }
         } catch (err) {
             if (err instanceof Error && err.name === "AccessDenied") {
                 throw new this.serverless.classes.Error(
@@ -879,10 +889,7 @@ class FrontendPlugin implements Plugin {
             }
             throw err;
         }
-
-        return contents.flatMap((object) =>
-            object.Key != null ? [{ Key: object.Key }] : [],
-        );
+        return objects;
     }
 
     async listObjects(bucketName: string) {
@@ -891,12 +898,19 @@ class FrontendPlugin implements Plugin {
 
     async deleteObjects(bucketName: string) {
         const objectsInBucket = await this.listObjects(bucketName);
-        if (objectsInBucket.length) {
+        for (
+            let start = 0;
+            start < objectsInBucket.length;
+            start += S3_DELETE_BATCH_SIZE
+        ) {
             const data = await this.#s3Client.send(
                 new DeleteObjectsCommand({
                     Bucket: bucketName,
                     Delete: {
-                        Objects: objectsInBucket,
+                        Objects: objectsInBucket.slice(
+                            start,
+                            start + S3_DELETE_BATCH_SIZE,
+                        ),
                     },
                 }),
             );
