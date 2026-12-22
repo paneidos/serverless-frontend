@@ -1,6 +1,21 @@
 import { spawn } from "node:child_process";
 import fs, { readdir } from "node:fs/promises";
 import * as path from "node:path";
+import {
+    CloudFormationClient,
+    DescribeStackResourcesCommand,
+    DescribeStacksCommand,
+} from "@aws-sdk/client-cloudformation";
+import {
+    CloudFrontClient,
+    CreateInvalidationCommand,
+} from "@aws-sdk/client-cloudfront";
+import {
+    DeleteObjectsCommand,
+    ListObjectsV2Command,
+    PutObjectCommand,
+    S3Client,
+} from "@aws-sdk/client-s3";
 import archiver from "archiver";
 import { identifyPackageManager } from "identify-package-manager";
 import mime from "mime";
@@ -33,11 +48,6 @@ import type {
     AwsV3ClientConfig,
     ServerlessPlus,
 } from "./types";
-
-interface AwsOutput {
-    OutputKey: string;
-    OutputValue: string;
-}
 
 type Framework = "vite" | "nitro" | "nuxt" | "tanstack-start";
 
@@ -101,6 +111,9 @@ class FrontendPlugin implements Plugin {
     log: Plugin.Logging["log"];
     progress: Plugin.Logging["progress"];
     #awsSdkV3Config: AwsV3ClientConfig | undefined;
+    #cloudFormation: CloudFormationClient | undefined;
+    #cloudFront: CloudFrontClient | undefined;
+    #s3: S3Client | undefined;
 
     constructor(
         serverless: ServerlessPlus & ServerlessOutputs,
@@ -197,6 +210,34 @@ class FrontendPlugin implements Plugin {
         return this.#awsSdkV3Config;
     }
 
+    get #cloudFormationClient(): CloudFormationClient {
+        this.#cloudFormation ??= new CloudFormationClient(
+            this.#getAwsSdkV3Config(),
+        );
+        return this.#cloudFormation;
+    }
+
+    get #cloudFrontClient(): CloudFrontClient {
+        this.#cloudFront ??= new CloudFrontClient(this.#getAwsSdkV3Config());
+        return this.#cloudFront;
+    }
+
+    get #s3Client(): S3Client {
+        this.#s3 ??= new S3Client(this.#getAwsSdkV3Config());
+        return this.#s3;
+    }
+
+    async #getStackResourceId(logicalId: string): Promise<string | undefined> {
+        const result = await this.#cloudFormationClient.send(
+            new DescribeStackResourcesCommand({
+                StackName: this.provider.naming.getStackName(),
+            }),
+        );
+        return result.StackResources?.find(
+            (resource) => resource.LogicalResourceId === logicalId,
+        )?.PhysicalResourceId;
+    }
+
     async #hasFile(name: string): Promise<boolean> {
         try {
             const stat = await fs.stat(name);
@@ -263,29 +304,22 @@ class FrontendPlugin implements Plugin {
     ): Promise<Record<string, string>> {
         const stackName = this.provider.naming.getStackName();
         try {
-            const result = await this.provider.request(
-                "CloudFormation",
-                "describeStacks",
-                { StackName: stackName },
+            const result = await this.#cloudFormationClient.send(
+                new DescribeStacksCommand({ StackName: stackName }),
             );
-            if (result.Stacks.length === 0) {
-                return {};
-            }
-            return result.Stacks[0].Outputs.reduce(
-                (obj: Record<string, string>, output: AwsOutput) => {
-                    obj[output.OutputKey] = output.OutputValue;
-                    return obj;
-                },
-                {} satisfies Record<string, string>,
+            const outputs = result.Stacks?.[0]?.Outputs ?? [];
+            return Object.fromEntries(
+                outputs.map((output) => [
+                    output.OutputKey ?? "",
+                    output.OutputValue ?? "",
+                ]),
             );
         } catch (e) {
+            // CloudFormation reports a missing stack as a ValidationError
             if (
                 !throwWhenMissing &&
-                typeof e === "object" &&
-                e != null &&
-                "code" in e &&
-                e.code ===
-                    "AWS_CLOUD_FORMATION_DESCRIBE_STACKS_VALIDATION_ERROR"
+                e instanceof Error &&
+                e.name === "ValidationError"
             ) {
                 return {};
             }
@@ -801,9 +835,9 @@ class FrontendPlugin implements Plugin {
                 Bucket: bucketName,
                 Key: targetKey,
                 CacheControl: cacheControl,
-                ContentType: mime.getType(fullPath),
+                ContentType: mime.getType(fullPath) ?? undefined,
             };
-            await this.provider.request("S3", "putObject", params);
+            await this.#s3Client.send(new PutObjectCommand(params));
         }
         uploadProgress.remove();
     }
@@ -811,66 +845,44 @@ class FrontendPlugin implements Plugin {
     async createInvalidation() {
         const invalidateProgress = this.progress.get("invalidate");
         invalidateProgress.update("Creating invalidation");
-        const stackName = this.provider.naming.getStackName();
-        const result: {
-            StackResources: Array<{
-                LogicalResourceId: string;
-                PhysicalResourceId: string;
-            }>;
-        } = await this.provider.request(
-            "CloudFormation",
-            "describeStackResources",
-            { StackName: stackName },
-        );
-        const distribution = result.StackResources.find(
-            (resource) => resource.LogicalResourceId === "SiteDistribution",
-        );
-        const distributionId = distribution?.PhysicalResourceId;
+        const distributionId =
+            await this.#getStackResourceId("SiteDistribution");
         if (distributionId != null) {
-            await this.provider.request("CloudFront", "createInvalidation", {
-                DistributionId: distributionId,
-                InvalidationBatch: {
-                    CallerReference: new Date().toISOString(),
-                    Paths: {
-                        Quantity: 1,
-                        Items: ["/*"],
+            await this.#cloudFrontClient.send(
+                new CreateInvalidationCommand({
+                    DistributionId: distributionId,
+                    InvalidationBatch: {
+                        CallerReference: new Date().toISOString(),
+                        Paths: {
+                            Quantity: 1,
+                            Items: ["/*"],
+                        },
                     },
-                },
-            });
+                }),
+            );
         }
         invalidateProgress.remove();
     }
 
     async listObjectsV2(bucketName: string): Promise<Array<{ Key: string }>> {
-        const objectsInBucket: { Key: string }[] = [];
-
-        let result: { Contents: { Key: string }[] } | undefined;
+        let contents: Array<{ Key?: string }>;
         try {
-            result = await this.provider.request("S3", "listObjectsV2", {
-                Bucket: bucketName,
-                Prefix: "",
-            });
+            const result = await this.#s3Client.send(
+                new ListObjectsV2Command({ Bucket: bucketName, Prefix: "" }),
+            );
+            contents = result.Contents ?? [];
         } catch (err) {
-            if (
-                err instanceof Error &&
-                "code" in err &&
-                err.code === "AWS_S3_LIST_OBJECTS_V2_ACCESS_DENIED"
-            ) {
+            if (err instanceof Error && err.name === "AccessDenied") {
                 throw new this.serverless.classes.Error(
-                    `Could not list objects in the deployment bucket. Make sure you have sufficient permissions to access it. [${err.code}]`,
+                    "Could not list objects in the deployment bucket. Make sure you have sufficient permissions to access it. [AWS_S3_LIST_OBJECTS_V2_ACCESS_DENIED]",
                 );
             }
             throw err;
         }
 
-        if (result) {
-            result.Contents.forEach((object) => {
-                objectsInBucket.push({
-                    Key: object.Key,
-                });
-            });
-        }
-        return objectsInBucket;
+        return contents.flatMap((object) =>
+            object.Key != null ? [{ Key: object.Key }] : [],
+        );
     }
 
     async listObjects(bucketName: string) {
@@ -880,12 +892,14 @@ class FrontendPlugin implements Plugin {
     async deleteObjects(bucketName: string) {
         const objectsInBucket = await this.listObjects(bucketName);
         if (objectsInBucket.length) {
-            const data = await this.provider.request("S3", "deleteObjects", {
-                Bucket: bucketName,
-                Delete: {
-                    Objects: objectsInBucket,
-                },
-            });
+            const data = await this.#s3Client.send(
+                new DeleteObjectsCommand({
+                    Bucket: bucketName,
+                    Delete: {
+                        Objects: objectsInBucket,
+                    },
+                }),
+            );
             if (data?.Errors?.length) {
                 const firstErrorCode = data.Errors[0].Code;
 
@@ -903,21 +917,7 @@ class FrontendPlugin implements Plugin {
     }
 
     async emptySiteBucket() {
-        const stackName = this.provider.naming.getStackName();
-        const result: {
-            StackResources: Array<{
-                LogicalResourceId: string;
-                PhysicalResourceId: string;
-            }>;
-        } = await this.provider.request(
-            "CloudFormation",
-            "describeStackResources",
-            { StackName: stackName },
-        );
-        const siteBucket = result.StackResources.find(
-            (resource) => resource.LogicalResourceId === "SiteBucket",
-        );
-        const bucketName = siteBucket?.PhysicalResourceId;
+        const bucketName = await this.#getStackResourceId("SiteBucket");
         if (bucketName != null) {
             await this.deleteObjects(bucketName);
         } else {

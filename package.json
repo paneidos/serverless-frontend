@@ -28,7 +28,6 @@
     "test": "jest"
   },
   "devDependencies": {
-    "@aws-sdk/types": "^3.922.0",
     "@babel/core": "^7.28.5",
     "@babel/preset-env": "^7.28.5",
     "@biomejs/biome": "2.3.2",
@@ -47,16 +46,12 @@
     "README.md"
   ],
   "dependencies": {
+    "@aws-sdk/client-cloudformation": "^3.922.0",
+    "@aws-sdk/client-cloudfront": "^3.922.0",
+    "@aws-sdk/client-s3": "^3.922.0",
+    "@aws-sdk/types": "^3.922.0",
     "archiver": "^7.0.1",
     "identify-package-manager": "^1.1.0",
     "mime": "^4.1.0"
-  },
-  "peerDependencies": {
-    "@aws-sdk/types": "^3.922.0"
-  },
-  "peerDependenciesMeta": {
-    "@aws-sdk/types": {
-      "optional": true
-    }
   }
 }
