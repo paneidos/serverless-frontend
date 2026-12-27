@@ -34,6 +34,15 @@ If you're using TanStack Start, Nuxt or a Vite project,
 the configuration will be automatically detected.
 The plugin detects your package manager based on the lock file present.
 
+# Supported frameworks
+
+| Framework | Deployment method | SSR | SPA | Notes |
+| --------- | ----------------- | --- | --- | ---- |
+| Nuxt | Nitro (v2/v3) | ✅ | ❌ | - |
+| TanStack Start | Nitro (v2/v3) | ✅ | ❌ | - |
+| Vite | Standard | ⚠️ | ✅ | SSR is build-only |
+| Custom | Nitro (v2/v3) | ✅ | ❌ | - |
+
 # Customisation
 
 ## Custom build command
